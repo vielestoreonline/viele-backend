@@ -16,10 +16,10 @@ const stripe = new Stripe(process.env.STRIPE_SECRET_KEY, {
   httpClient: Stripe.createFetchHttpClient(),
 });
 
-// Initialize Firebase Admin (subscription state sync to Firestore)
+// Initialize Firebase Admin (subscription state sync to Firestore + request auth)
+const admin = require('firebase-admin');
 let firestoreDb = null;
 try {
-  const admin = require('firebase-admin');
   const serviceAccount = process.env.FIREBASE_SERVICE_ACCOUNT
     ? JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT)
     : require('./serviceAccountKey.json');
@@ -28,6 +28,30 @@ try {
   console.log('Firebase Admin initialized - subscription sync enabled');
 } catch (err) {
   console.warn('Firebase Admin not initialized - subscription sync disabled:', err.message);
+}
+
+const OWNER_EMAIL = 'vielestoreonline@gmail.com';
+
+// Verify the caller's Firebase ID token (sent by the frontend as Authorization: Bearer ...)
+async function authenticate(req, res, next) {
+  const header = req.headers.authorization || '';
+  const token = header.startsWith('Bearer ') ? header.slice(7) : null;
+  if (!token || !firestoreDb) {
+    return res.status(401).json({ error: 'Authentication required' });
+  }
+  try {
+    req.user = await admin.auth().verifyIdToken(token);
+    next();
+  } catch {
+    return res.status(401).json({ error: 'Invalid or expired token' });
+  }
+}
+
+function requireOwner(req, res, next) {
+  if (req.user?.email !== OWNER_EMAIL) {
+    return res.status(403).json({ error: 'Owner access required' });
+  }
+  next();
 }
 
 // Stripe subscription price IDs per seller tier (set in Railway env)
@@ -116,89 +140,10 @@ app.get('/', (req, res) => {
 });
 
 // ==========================================
-// CREATE PAYMENT INTENT (Buyer pays)
-// ==========================================
-// This creates a payment that holds money in YOUR Stripe account
-app.post('/api/create-payment-intent', async (req, res) => {
-  try {
-    const { amount, currency = 'gbp', orderId, buyerEmail, sellerStripeAccountId } = req.body;
-
-    if (!amount || amount <= 0) {
-      return res.status(400).json({ error: 'Invalid amount' });
-    }
-
-    // Calculate platform fee (10%)
-    const platformFee = Math.round(amount * 0.10);
-
-    // Create payment intent
-    // Money goes to YOUR platform account (escrow/holding)
-    const paymentIntent = await stripe.paymentIntents.create({
-      amount: Math.round(amount * 100), // Convert to pence/cents
-      currency: currency.toLowerCase(),
-      automatic_payment_methods: { enabled: true },
-      metadata: {
-        orderId: orderId || `order_${Date.now()}`,
-        buyerEmail: buyerEmail || '',
-        platformFee: platformFee.toString(),
-        sellerReceives: (amount - platformFee).toString(),
-        ...(sellerStripeAccountId && { sellerAccount: sellerStripeAccountId }),
-      },
-      // Optional: capture_method: 'manual' for delayed capture
-    });
-
-    console.log(`Payment intent created: ${paymentIntent.id} for £${amount}`);
-
-    res.json({
-      clientSecret: paymentIntent.client_secret,
-      paymentIntentId: paymentIntent.id,
-      amount: amount,
-      platformFee: platformFee,
-      sellerReceives: amount - platformFee,
-    });
-  } catch (error) {
-    console.error('Error creating payment intent:', error);
-    res.status(500).json({
-      error: 'Failed to create payment intent',
-      message: error.message,
-    });
-  }
-});
-
-// ==========================================
-// CONFIRM PAYMENT (After buyer confirms)
-// ==========================================
-app.post('/api/confirm-payment', async (req, res) => {
-  try {
-    const { paymentIntentId } = req.body;
-
-    const paymentIntent = await stripe.paymentIntents.retrieve(paymentIntentId);
-
-    if (paymentIntent.status !== 'succeeded') {
-      return res.status(400).json({
-        error: 'Payment not successful',
-        status: paymentIntent.status,
-      });
-    }
-
-    console.log(`Payment confirmed: ${paymentIntentId}`);
-
-    res.json({
-      status: 'success',
-      paymentIntentId: paymentIntent.id,
-      amount: paymentIntent.amount / 100,
-      metadata: paymentIntent.metadata,
-    });
-  } catch (error) {
-    console.error('Error confirming payment:', error);
-    res.status(500).json({ error: error.message });
-  }
-});
-
-// ==========================================
 // CREATE SELLER CONNECTED ACCOUNT
 // ==========================================
 // When a seller signs up, create a Stripe Connect account for them
-app.post('/api/create-seller-account', async (req, res) => {
+app.post('/api/create-seller-account', authenticate, async (req, res) => {
   try {
     const { email, name, country = 'GB' } = req.body;
 
@@ -247,7 +192,7 @@ app.post('/api/create-seller-account', async (req, res) => {
 // ==========================================
 // SELLER ONBOARDING LINK (re-open setup for an existing account)
 // ==========================================
-app.post('/api/seller-onboarding-link', async (req, res) => {
+app.post('/api/seller-onboarding-link', authenticate, async (req, res) => {
   try {
     const { accountId } = req.body;
     if (!accountId) return res.status(400).json({ error: 'accountId is required' });
@@ -270,7 +215,7 @@ app.post('/api/seller-onboarding-link', async (req, res) => {
 // ==========================================
 // SELLER ACCOUNT STATUS (has the seller finished Connect onboarding?)
 // ==========================================
-app.post('/api/seller-account-status', async (req, res) => {
+app.post('/api/seller-account-status', authenticate, async (req, res) => {
   try {
     const { accountId } = req.body;
     if (!accountId) return res.status(400).json({ error: 'accountId is required' });
@@ -291,7 +236,7 @@ app.post('/api/seller-account-status', async (req, res) => {
 // PAYOUT TO SELLER (Release funds after delivery)
 // ==========================================
 // Transfer money from your account to the seller's connected account
-app.post('/api/payout-seller', async (req, res) => {
+app.post('/api/payout-seller', authenticate, async (req, res) => {
   try {
     const { sellerStripeAccountId, amount, orderId, description } = req.body;
 
@@ -299,6 +244,13 @@ app.post('/api/payout-seller', async (req, res) => {
       return res.status(400).json({
         error: 'sellerStripeAccountId and amount are required',
       });
+    }
+
+    // The payout can only go to the CONNECTED ACCOUNT OWNED BY THE CALLER
+    const callerDoc = await firestoreDb.collection('users').doc(req.user.uid).get();
+    const callerAccountId = callerDoc.data()?.stripeAccountId;
+    if (!callerAccountId || callerAccountId !== sellerStripeAccountId) {
+      return res.status(403).json({ error: 'Payouts are only permitted to your own connected account' });
     }
 
     // Create a transfer to the seller's connected account
@@ -352,7 +304,7 @@ app.get('/api/payout/:transferId', async (req, res) => {
 // ==========================================
 // Line items are built SERVER-SIDE from the Firestore order, so the buyer
 // can never tamper with amounts. Money lands in the platform account (escrow).
-app.post('/api/checkout-order', async (req, res) => {
+app.post('/api/checkout-order', authenticate, async (req, res) => {
   try {
     const { orderId } = req.body;
     if (!orderId) return res.status(400).json({ error: 'orderId is required' });
@@ -361,6 +313,11 @@ app.post('/api/checkout-order', async (req, res) => {
     const orderSnap = await firestoreDb.collection('orders').doc(orderId).get();
     if (!orderSnap.exists) return res.status(404).json({ error: 'Order not found' });
     const order = orderSnap.data();
+
+    // Only the buyer (or the owner) can pay for an order
+    if (order.userId !== req.user.uid && req.user.email !== OWNER_EMAIL) {
+      return res.status(403).json({ error: 'This order belongs to another account' });
+    }
 
     if (order.status !== 'pending') {
       return res.status(400).json({ error: 'Order has already been processed' });
@@ -403,7 +360,7 @@ app.post('/api/checkout-order', async (req, res) => {
 // ==========================================
 // REFUND AN ORDER (admin, after approving a return)
 // ==========================================
-app.post('/api/refund-order', async (req, res) => {
+app.post('/api/refund-order', authenticate, requireOwner, async (req, res) => {
   try {
     const { orderId } = req.body;
     if (!orderId) return res.status(400).json({ error: 'orderId is required' });
@@ -441,9 +398,12 @@ app.post('/api/refund-order', async (req, res) => {
 // ==========================================
 // SUBSCRIPTION CHECKOUT (seller picks a tier)
 // ==========================================
-app.post('/api/subscription/checkout', async (req, res) => {
+app.post('/api/subscription/checkout', authenticate, async (req, res) => {
   try {
     const { uid, tier, email } = req.body;
+    if (uid !== req.user.uid) {
+      return res.status(403).json({ error: 'You can only start checkout for your own account' });
+    }
     const price = TIER_PRICES[tier];
     if (!uid || !tier) {
       return res.status(400).json({ error: 'uid and tier are required' });
@@ -474,10 +434,12 @@ app.post('/api/subscription/checkout', async (req, res) => {
 // ==========================================
 // BILLING PORTAL (manage / cancel subscription)
 // ==========================================
-app.post('/api/subscription/portal', async (req, res) => {
+app.post('/api/subscription/portal', authenticate, async (req, res) => {
   try {
     const { uid } = req.body;
-    if (!uid) return res.status(400).json({ error: 'uid is required' });
+    if (uid !== req.user.uid) {
+      return res.status(403).json({ error: 'You can only open the portal for your own account' });
+    }
     if (!firestoreDb) return res.status(500).json({ error: 'Subscription sync not configured' });
 
     const userDoc = await firestoreDb.collection('users').doc(uid).get();
