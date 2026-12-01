@@ -705,8 +705,58 @@ app.post('/api/email/order-confirmation', async (req, res) => {
   }
 });
 
-// Send shipping notification (called by the seller dashboard when tracking is added)
-app.post('/api/email/shipping-update', async (req, res) => {
+// Notify a store's followers about a new product (called by the seller dashboard after adding a product)
+app.post('/api/notify-followers', authenticate, async (req, res) => {
+  try {
+    const { brandId, productName, productPrice } = req.body;
+    if (!brandId || !productName) {
+      return res.status(400).json({ error: 'brandId and productName are required' });
+    }
+    if (!firestoreDb) return res.status(500).json({ error: 'Database not configured' });
+
+    // Only the store's owner (or the platform owner) can alert its followers
+    const callerDoc = await firestoreDb.collection('users').doc(req.user.uid).get();
+    const caller = callerDoc.data() || {};
+    if (req.user.email !== OWNER_EMAIL && caller.brandId !== brandId) {
+      return res.status(403).json({ error: 'You can only notify followers of your own store' });
+    }
+
+    const brandDoc = await firestoreDb.collection('brands').doc(brandId).get();
+    const storeName = brandDoc.data()?.name || caller.storeName || 'a store you follow';
+
+    const followersSnap = await firestoreDb.collection('users')
+      .where('followedBrands', 'array-contains', brandId)
+      .limit(500)
+      .get();
+
+    let sent = 0;
+    for (const doc of followersSnap.docs) {
+      const follower = doc.data();
+      if (!follower.email) continue;
+      try {
+        await emailService.sendNewProductEmail({
+          to: follower.email,
+          followerName: follower.name || 'there',
+          storeName,
+          productName,
+          productPrice: productPrice || 0,
+          storeUrl: `${process.env.FRONTEND_URL || 'https://www.viele.store'}/store/${brandId}`,
+        });
+        sent++;
+      } catch (e) {
+        console.error(`Follower alert failed for ${follower.email}:`, e.message);
+      }
+    }
+
+    res.json({ notified: sent });
+  } catch (err) {
+    console.error('Notify followers error:', err.message);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// Email the buyer that their order shipped (fire-and-forget from the seller dashboard)
+app.post('/api/email/shipping-update', authenticate, async (req, res) => {
   try {
     const { orderId, trackingUrl } = req.body;
     if (!orderId) return res.status(400).json({ error: 'orderId is required' });

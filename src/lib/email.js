@@ -391,12 +391,51 @@ async function sendShippingUpdateEmail({ to, name, orderId, carrier, trackingNum
   }
 }
 
+// New product alert for store followers
+async function sendNewProductEmail({ to, followerName, storeName, productName, productPrice, storeUrl }) {
+  if (!resend) {
+    console.log('[EMAIL MOCK] New product alert to:', to, 'Product:', productName);
+    return { id: 'mock-newproduct-' + Date.now() };
+  }
+
+  try {
+    const result = await resend.emails.send({
+      from: `Viele <${FROM_EMAIL}>`,
+      to,
+      subject: `New drop from ${storeName}: ${productName}`,
+      html: `
+        <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; max-width: 600px; margin: 0 auto; padding: 24px;">
+          <h1 style="font-size: 24px; margin-bottom: 8px;">New drop from ${storeName}</h1>
+          <p style="color: #555;">Hi ${followerName}, a store you follow just listed something new.</p>
+          <div style="background: #f9fafb; border-radius: 12px; padding: 20px; margin: 20px 0;">
+            <p style="margin: 0; font-weight: 600; font-size: 18px;">${productName}</p>
+            <p style="margin: 8px 0 0; color: #555;">£${Number(productPrice).toFixed(2)}</p>
+          </div>
+          <div style="text-align: center; margin: 24px 0;">
+            <a href="${storeUrl}" style="display: inline-block; background: #000; color: #fff; padding: 14px 32px; border-radius: 999px; text-decoration: none; font-weight: 600;">View the drop</a>
+          </div>
+          <p style="color: #999; font-size: 12px;">You're receiving this because you follow ${storeName} on Viele.</p>
+          <hr style="border: none; border-top: 1px solid #eee; margin: 24px 0;">
+          <p style="color: #999; font-size: 12px;">Viele — fashion from emerging brands</p>
+        </div>
+      `,
+    });
+
+    console.log(`New product alert sent to ${to}:`, result.data?.id);
+    return result;
+  } catch (error) {
+    console.error('Failed to send new product email:', error);
+    throw error;
+  }
+}
+
 module.exports = {
   isEmailEnabled,
   sendWelcomeEmail,
   sendPasswordResetEmail,
   sendOrderConfirmationEmail,
   sendShippingUpdateEmail,
+  sendNewProductEmail,
   sendSellerOrderNotification,
   sendPayoutConfirmationEmail,
 };
