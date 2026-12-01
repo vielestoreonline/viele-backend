@@ -543,7 +543,8 @@ app.post('/api/webhook', async (req, res) => {
       } else if (session.mode === 'payment' && firestoreDb && session.metadata?.orderId) {
         const orderRef = firestoreDb.collection('orders').doc(session.metadata.orderId);
         await orderRef.set({
-          status: 'confirmed',
+          // Payment received — the SELLER manually confirms the order from their dashboard
+          status: 'paid',
           stripeSessionId: session.id,
           stripePaymentIntentId: session.payment_intent,
           paidAt: new Date().toISOString(),
