@@ -429,6 +429,40 @@ async function sendNewProductEmail({ to, followerName, storeName, productName, p
   }
 }
 
+// Invite email: sent by the owner to waitlist members they're letting in
+async function sendInviteEmail({ to }) {
+  if (!resend) {
+    console.log('[EMAIL MOCK] Invite to:', to);
+    return { id: 'mock-invite-' + Date.now() };
+  }
+
+  try {
+    const result = await resend.emails.send({
+      from: `Viele <${FROM_EMAIL}>`,
+      to,
+      subject: "You're invited to Viele",
+      html: `
+        <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; max-width: 600px; margin: 0 auto; padding: 24px;">
+          <h1 style="font-size: 24px; margin-bottom: 8px;">You're in.</h1>
+          <p style="color: #555;">You've been invited to shop Viele — a curated marketplace for emerging fashion brands.</p>
+          <div style="text-align: center; margin: 24px 0;">
+            <a href="https://www.viele.store" style="display: inline-block; background: #000; color: #fff; padding: 14px 32px; border-radius: 999px; text-decoration: none; font-weight: 600;">Enter Viele</a>
+          </div>
+          <p style="color: #555;">Sign up with <strong>${to}</strong> to get through the door.</p>
+          <hr style="border: none; border-top: 1px solid #eee; margin: 24px 0;">
+          <p style="color: #999; font-size: 12px;">Viele — fashion from emerging brands</p>
+        </div>
+      `,
+    });
+
+    console.log(`Invite sent to ${to}:`, result.data?.id);
+    return result;
+  } catch (error) {
+    console.error('Failed to send invite:', error);
+    throw error;
+  }
+}
+
 module.exports = {
   isEmailEnabled,
   sendWelcomeEmail,
@@ -436,6 +470,7 @@ module.exports = {
   sendOrderConfirmationEmail,
   sendShippingUpdateEmail,
   sendNewProductEmail,
+  sendInviteEmail,
   sendSellerOrderNotification,
   sendPayoutConfirmationEmail,
 };

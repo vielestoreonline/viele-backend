@@ -755,6 +755,19 @@ app.post('/api/notify-followers', authenticate, async (req, res) => {
   }
 });
 
+// Send an invite email to a waitlist member (owner only)
+app.post('/api/send-invite', authenticate, requireOwner, async (req, res) => {
+  try {
+    const { email } = req.body;
+    if (!email) return res.status(400).json({ error: 'email is required' });
+    const result = await emailService.sendInviteEmail({ to: email });
+    res.json({ sent: true, messageId: result.id });
+  } catch (err) {
+    console.error('Send invite error:', err.message);
+    res.status(500).json({ error: err.message });
+  }
+});
+
 // Email the buyer that their order shipped (fire-and-forget from the seller dashboard)
 app.post('/api/email/shipping-update', authenticate, async (req, res) => {
   try {
