@@ -463,6 +463,41 @@ async function sendInviteEmail({ to }) {
   }
 }
 
+// Swap accepted: both parties get the good news
+async function sendSwapAcceptedEmail({ to, name, partnerUsername, yourItem, theirItem }) {
+  if (!resend) {
+    console.log('[EMAIL MOCK] Swap accepted to:', to);
+    return { id: 'mock-swap-' + Date.now() };
+  }
+
+  try {
+    const result = await resend.emails.send({
+      from: `Viele <${FROM_EMAIL}>`,
+      to,
+      subject: 'Swap accepted!',
+      html: `
+        <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; max-width: 600px; margin: 0 auto; padding: 24px;">
+          <h1 style="font-size: 24px; margin-bottom: 8px;">Swap accepted!</h1>
+          <p style="color: #555;">Hi ${name}, <strong>@${partnerUsername}</strong> accepted your swap on Viele.</p>
+          <div style="background: #f9fafb; border-radius: 12px; padding: 20px; margin: 20px 0;">
+            <p style="margin: 0;"><strong>You receive:</strong> ${theirItem}</p>
+            <p style="margin: 8px 0 0;"><strong>They receive:</strong> ${yourItem}</p>
+          </div>
+          <p style="color: #555;">Arrange postage between yourselves and share tracking when sent. Happy swapping!</p>
+          <hr style="border: none; border-top: 1px solid #eee; margin: 24px 0;">
+          <p style="color: #999; font-size: 12px;">Viele — fashion from emerging brands</p>
+        </div>
+      `,
+    });
+
+    console.log(`Swap accepted email sent to ${to}:`, result.data?.id);
+    return result;
+  } catch (error) {
+    console.error('Failed to send swap email:', error);
+    throw error;
+  }
+}
+
 module.exports = {
   isEmailEnabled,
   sendWelcomeEmail,
@@ -471,6 +506,7 @@ module.exports = {
   sendShippingUpdateEmail,
   sendNewProductEmail,
   sendInviteEmail,
+  sendSwapAcceptedEmail,
   sendSellerOrderNotification,
   sendPayoutConfirmationEmail,
 };

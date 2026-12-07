@@ -780,6 +780,61 @@ app.post('/api/send-invite', authenticate, requireOwner, async (req, res) => {
   }
 });
 
+// Email both parties when a swap is accepted (called by the listing owner)
+app.post('/api/email/swap-accepted', authenticate, async (req, res) => {
+  try {
+    const { offerId } = req.body;
+    if (!offerId) return res.status(400).json({ error: 'offerId is required' });
+    if (!firestoreDb) return res.status(500).json({ error: 'Database not configured' });
+
+    const offerSnap = await firestoreDb.collection('swapOffers').doc(offerId).get();
+    if (!offerSnap.exists) return res.status(404).json({ error: 'Offer not found' });
+    const offer = offerSnap.data();
+
+    // Only the listing owner (or platform owner) can trigger the acceptance emails
+    if (!OWNER_EMAILS.includes(req.user.email) && offer.listingOwnerId !== req.user.uid) {
+      return res.status(403).json({ error: 'Only the listing owner can do this' });
+    }
+
+    const [offererSnap, ownerSnap] = await Promise.all([
+      firestoreDb.collection('users').doc(offer.offererId).get(),
+      firestoreDb.collection('users').doc(offer.listingOwnerId).get(),
+    ]);
+    const offerer = offererSnap.data() || {};
+    const owner = ownerSnap.data() || {};
+
+    const theirItem = offer.listingTitle || 'your item';
+    const offeredItem = offer.offeredListingTitle || (offer.offerImages?.length ? 'the offered item' : 'their item');
+
+    let sent = 0;
+    if (offerer.email) {
+      await emailService.sendSwapAcceptedEmail({
+        to: offerer.email,
+        name: offerer.name || 'there',
+        partnerUsername: owner.username || owner.name || 'your swap partner',
+        yourItem: theirItem,
+        theirItem: offeredItem,
+      });
+      sent++;
+    }
+    if (owner.email && owner.email !== offerer.email) {
+      await emailService.sendSwapAcceptedEmail({
+        to: owner.email,
+        name: owner.name || 'there',
+        partnerUsername: offerer.username || offerer.name || 'your swap partner',
+        yourItem: offeredItem,
+        theirItem: theirItem,
+      });
+      sent++;
+    }
+
+    res.json({ sent });
+  } catch (err) {
+    console.error('Swap accepted email error:', err.message);
+    res.status(500).json({ error: err.message });
+  }
+});
+
 // Email the buyer that their order shipped (fire-and-forget from the seller dashboard)
 app.post('/api/email/shipping-update', authenticate, async (req, res) => {
   try {
