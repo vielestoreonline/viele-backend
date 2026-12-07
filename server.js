@@ -339,6 +339,18 @@ app.post('/api/checkout-order', authenticate, async (req, res) => {
       return res.status(400).json({ error: 'Order has no items' });
     }
 
+    // Buyer transaction fee as its own Stripe line item
+    if (order.fee && order.fee > 0) {
+      lineItems.push({
+        quantity: 1,
+        price_data: {
+          currency: 'gbp',
+          unit_amount: Math.round(order.fee * 100),
+          product_data: { name: 'Transaction fee' },
+        },
+      });
+    }
+
     const frontendUrl = process.env.FRONTEND_URL || 'https://www.viele.store';
     const session = await stripe.checkout.sessions.create({
       mode: 'payment',
