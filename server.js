@@ -30,7 +30,7 @@ try {
   console.warn('Firebase Admin not initialized - subscription sync disabled:', err.message);
 }
 
-const OWNER_EMAIL = 'vielestoreonline@gmail.com';
+const OWNER_EMAILS = ['vielestoreonline@gmail.com', 'ukdeefect@gmail.com'];
 
 // Verify the caller's Firebase ID token (sent by the frontend as Authorization: Bearer ...)
 async function authenticate(req, res, next) {
@@ -48,7 +48,7 @@ async function authenticate(req, res, next) {
 }
 
 function requireOwner(req, res, next) {
-  if (req.user?.email !== OWNER_EMAIL) {
+  if (!OWNER_EMAILS.includes(req.user?.email)) {
     return res.status(403).json({ error: 'Owner access required' });
   }
   next();
@@ -315,7 +315,7 @@ app.post('/api/checkout-order', authenticate, async (req, res) => {
     const order = orderSnap.data();
 
     // Only the buyer (or the owner) can pay for an order
-    if (order.userId !== req.user.uid && req.user.email !== OWNER_EMAIL) {
+    if (order.userId !== req.user.uid && !OWNER_EMAILS.includes(req.user.email)) {
       return res.status(403).json({ error: 'This order belongs to another account' });
     }
 
@@ -729,7 +729,7 @@ app.post('/api/notify-followers', authenticate, async (req, res) => {
     // Only the store's owner (or the platform owner) can alert its followers
     const callerDoc = await firestoreDb.collection('users').doc(req.user.uid).get();
     const caller = callerDoc.data() || {};
-    if (req.user.email !== OWNER_EMAIL && caller.brandId !== brandId) {
+    if (!OWNER_EMAILS.includes(req.user.email) && caller.brandId !== brandId) {
       return res.status(403).json({ error: 'You can only notify followers of your own store' });
     }
 
