@@ -30,7 +30,7 @@ try {
   console.warn('Firebase Admin not initialized - subscription sync disabled:', err.message);
 }
 
-const OWNER_EMAILS = ['vielestoreonline@gmail.com', 'ukdeefect@gmail.com'];
+const OWNER_EMAILS = ['vielestoreonline@gmail.com'];
 
 // Verify the caller's Firebase ID token (sent by the frontend as Authorization: Bearer ...)
 async function authenticate(req, res, next) {
