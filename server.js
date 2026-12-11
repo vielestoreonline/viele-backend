@@ -236,39 +236,147 @@ app.post('/api/seller-account-status', authenticate, async (req, res) => {
 // PAYOUT TO SELLER (Release funds after delivery)
 // ==========================================
 // Transfer money from your account to the seller's connected account
+const PAYOUT_HOLD_DAYS = 14;
+const COMMISSION_RATES = { premiere: 0.05, pro: 0.03, 'pro-plus': 0.01 };
+const OPEN_RETURN_STATUSES = new Set(['requested', 'approved', 'in-transit', 'received']);
+
+function toIsoDate(value) {
+  if (!value) return null;
+  if (typeof value === 'string') return value;
+  if (typeof value.toDate === 'function') return value.toDate().toISOString();
+  return null;
+}
+
+function grossForItems(order, brandId) {
+  return (order.items || [])
+    .filter((i) => i.product?.brandId === brandId)
+    .reduce((sum, i) => sum + (Number(i.product?.price) || 0) * (i.quantity || 1), 0);
+}
+
+// Server-side balance calculation — never trust a balance figure sent by the browser.
+// A delivered order clears PAYOUT_HOLD_DAYS after delivery and only once any return
+// requests on it are resolved.
+async function calculateSellerBalance(userId, userData) {
+  const isOwner = OWNER_EMAILS.includes(userData.email);
+  const brandId = userData.brandId;
+  if (!brandId) return { available: 0, clearing: 0, pending: 0, paidOut: 0 };
+
+  const tier = isOwner ? 'pro-plus' : userData.tier;
+  const commissionRate = isOwner ? 0 : (COMMISSION_RATES[tier] ?? 0.05);
+
+  const [ordersSnap, payoutsSnap, returnsSnap] = await Promise.all([
+    firestoreDb.collection('orders').get(),
+    firestoreDb.collection('payouts').where('sellerId', '==', userId).get(),
+    firestoreDb.collection('returnRequests').where('sellerId', '==', userId).get(),
+  ]);
+
+  const openReturnOrders = new Set();
+  returnsSnap.docs.forEach((d) => {
+    const r = d.data();
+    if (OPEN_RETURN_STATUSES.has(r.status)) openReturnOrders.add(r.orderId);
+  });
+
+  const paidOut = payoutsSnap.docs
+    .filter((d) => d.data().status === 'completed')
+    .reduce((sum, d) => sum + (Number(d.data().amount) || 0), 0);
+
+  const now = Date.now();
+  const holdMs = PAYOUT_HOLD_DAYS * 24 * 60 * 60 * 1000;
+  let clearedGross = 0;
+  let clearingGross = 0;
+  let pendingGross = 0;
+
+  ordersSnap.docs.forEach((d) => {
+    const order = d.data();
+    if (order.status === 'cancelled') return;
+    const gross = grossForItems(order, brandId);
+    if (gross <= 0) return;
+
+    if (order.status !== 'delivered') {
+      pendingGross += gross;
+      return;
+    }
+    if (order.returnStatus === 'refunded') return;
+    // Legacy order-level return requests (before returnRequests existed) also hold funds
+    if (order.returnStatus === 'requested' || order.returnStatus === 'approved') {
+      clearingGross += gross;
+      return;
+    }
+
+    const deliveredAt = toIsoDate(order.deliveredAt);
+    // Legacy delivered orders (before deliveredAt existed) count as already cleared.
+    const holdExpired = isOwner || !deliveredAt || (now - new Date(deliveredAt).getTime()) >= holdMs;
+    if (!holdExpired || openReturnOrders.has(d.id)) {
+      clearingGross += gross;
+    } else {
+      clearedGross += gross;
+    }
+  });
+
+  const available = Math.max(0, Math.round(clearedGross * (1 - commissionRate) * 100) / 100 - paidOut);
+  const clearing = Math.round(clearingGross * (1 - commissionRate) * 100) / 100;
+  const pending = Math.round(pendingGross * (1 - commissionRate) * 100) / 100;
+  return { available, clearing, pending, paidOut };
+}
+
 app.post('/api/payout-seller', authenticate, async (req, res) => {
   try {
-    const { sellerStripeAccountId, amount, orderId, description } = req.body;
+    const { sellerStripeAccountId, amount, description } = req.body;
 
-    if (!sellerStripeAccountId || !amount) {
-      return res.status(400).json({
-        error: 'sellerStripeAccountId and amount are required',
-      });
+    if (!sellerStripeAccountId || !amount || Number(amount) <= 0) {
+      return res.status(400).json({ error: 'sellerStripeAccountId and a positive amount are required' });
     }
 
     // The payout can only go to the CONNECTED ACCOUNT OWNED BY THE CALLER
     const callerDoc = await firestoreDb.collection('users').doc(req.user.uid).get();
-    const callerAccountId = callerDoc.data()?.stripeAccountId;
-    if (!callerAccountId || callerAccountId !== sellerStripeAccountId) {
+    if (!callerDoc.exists) return res.status(404).json({ error: 'User not found' });
+    const userData = callerDoc.data();
+    if (!userData.stripeAccountId || userData.stripeAccountId !== sellerStripeAccountId) {
       return res.status(403).json({ error: 'Payouts are only permitted to your own connected account' });
+    }
+
+    const balance = await calculateSellerBalance(req.user.uid, userData);
+    const requested = Math.round(Number(amount) * 100) / 100;
+    if (requested > balance.available + 0.001) {
+      return res.status(400).json({
+        error: `Amount exceeds your available balance (£${balance.available.toFixed(2)}). Funds from delivered orders clear after ${PAYOUT_HOLD_DAYS} days.`,
+      });
     }
 
     // Create a transfer to the seller's connected account
     const transfer = await stripe.transfers.create({
-      amount: Math.round(amount * 100), // Convert to pence/cents
+      amount: Math.round(requested * 100),
       currency: 'gbp',
       destination: sellerStripeAccountId,
       metadata: {
-        orderId: orderId || '',
+        sellerId: req.user.uid,
         description: description || 'Seller payout',
       },
     });
 
-    console.log(`Payout to seller: £${amount} → ${sellerStripeAccountId}`);
+    // Record the payout server-side so it cannot be skipped by the client
+    const now = new Date().toISOString();
+    await firestoreDb.collection('payouts').add({
+      sellerId: req.user.uid,
+      amount: requested,
+      status: 'completed',
+      method: 'stripe_transfer',
+      stripeTransferId: transfer.id,
+      requestedAt: now,
+      completedAt: now,
+    });
 
+    emailService.sendPayoutConfirmationEmail({
+      to: userData.email,
+      sellerName: userData.storeName || userData.name || 'there',
+      amount: requested,
+      orderId: 'payout',
+    }).catch(() => {});
+
+    console.log(`Payout to seller ${req.user.uid}: £${requested} → ${sellerStripeAccountId} (${transfer.id})`);
     res.json({
       transferId: transfer.id,
-      amount: amount,
+      amount: requested,
       status: transfer.status,
       sellerAccount: sellerStripeAccountId,
     });
@@ -372,9 +480,82 @@ app.post('/api/checkout-order', authenticate, async (req, res) => {
 // ==========================================
 // REFUND AN ORDER (admin, after approving a return)
 // ==========================================
+app.get('/api/payout-balance', authenticate, async (req, res) => {
+  try {
+    const callerDoc = await firestoreDb.collection('users').doc(req.user.uid).get();
+    if (!callerDoc.exists) return res.status(404).json({ error: 'User not found' });
+    const balance = await calculateSellerBalance(req.user.uid, callerDoc.data());
+    res.json(balance);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// Send return lifecycle emails to the right parties
+app.post('/api/email/return-update', authenticate, async (req, res) => {
+  try {
+    const { requestId, event, messagePreview } = req.body;
+    if (!requestId || !event) return res.status(400).json({ error: 'requestId and event are required' });
+    const snap = await firestoreDb.collection('returnRequests').doc(requestId).get();
+    if (!snap.exists) return res.status(404).json({ error: 'Return request not found' });
+    const r = snap.data();
+    const isOwner = OWNER_EMAILS.includes(req.user.email);
+    if (!isOwner && r.userId !== req.user.uid && r.sellerId !== req.user.uid) {
+      return res.status(403).json({ error: 'Not a participant on this return' });
+    }
+
+    const [buyerDoc, sellerDoc] = await Promise.all([
+      firestoreDb.collection('users').doc(r.userId).get(),
+      firestoreDb.collection('users').doc(r.sellerId).get(),
+    ]);
+    const buyer = buyerDoc.data() || {};
+    const seller = sellerDoc.data() || {};
+    const trackUrl = `${process.env.FRONTEND_URL || 'https://www.viele.store'}/track`;
+    const sellerUrl = `${process.env.FRONTEND_URL || 'https://www.viele.store'}/seller`;
+    const ownerEmail = OWNER_EMAILS[0];
+
+    const notifySellerAndOwner = async (body) => {
+      const jobs = [];
+      if (seller.email) jobs.push(emailService.sendReturnEmail({ to: seller.email, name: seller.storeName || seller.name, orderRef: r.orderRef, event, body, ctaUrl: sellerUrl }));
+      if (ownerEmail) jobs.push(emailService.sendReturnEmail({ to: ownerEmail, name: 'Viele', orderRef: r.orderRef, event, body: `[${r.storeName}] ${body}`, ctaUrl: sellerUrl }));
+      await Promise.allSettled(jobs);
+    };
+    const notifyBuyer = async (body) => {
+      if (buyer.email) await emailService.sendReturnEmail({ to: buyer.email, name: buyer.name, orderRef: r.orderRef, event, body, ctaUrl: trackUrl });
+    };
+
+    if (event === 'requested') {
+      await notifySellerAndOwner(`<b>${buyer.name || 'A customer'}</b> has requested a return for order #${r.orderRef}. Reason: <b>${r.reason.replace(/-/g, ' ')}</b>. Please review it in your seller dashboard.`);
+    } else if (event === 'approved') {
+      await notifyBuyer(`Your return for order #${r.orderRef} has been <b>approved</b>. Please post the item back within 14 days and enter your return tracking number.${r.returnAddress ? `<br><br><b>Return address:</b><br>${String(r.returnAddress).replace(/\n/g, '<br>')}` : ''}`);
+    } else if (event === 'declined') {
+      await notifyBuyer(`Your return request for order #${r.orderRef} was declined.${r.sellerNote ? ` Note: ${r.sellerNote}` : ''} You can reply on the return thread if you have questions.`);
+    } else if (event === 'in-transit') {
+      await notifySellerAndOwner(`The customer has sent the return for order #${r.orderRef} back to you.${r.returnTrackingNumber ? ` Return tracking: <b>${r.returnTrackingNumber}</b> (${r.returnCarrier || 'carrier'}).` : ''}`);
+    } else if (event === 'received') {
+      await notifyBuyer(`The seller has confirmed receipt of your return for order #${r.orderRef}. Your refund is being processed.`);
+    } else if (event === 'refunded') {
+      await notifyBuyer(`Your refund for the returned item(s) on order #${r.orderRef} has been issued back to your original payment method.`);
+    } else if (event === 'message') {
+      const author = req.user.uid === r.userId ? 'customer' : (isOwner ? 'owner' : 'seller');
+      const preview = String(messagePreview || '').slice(0, 300);
+      if (author === 'customer') {
+        await notifySellerAndOwner(`New message on return for order #${r.orderRef}: "${preview}"`);
+      } else {
+        await notifyBuyer(`New message on return for order #${r.orderRef}: "${preview}"`);
+      }
+    }
+
+    res.json({ ok: true });
+  } catch (err) {
+    console.error('Return email error:', err.message);
+    res.status(500).json({ error: err.message });
+  }
+});
+
 app.post('/api/refund-order', authenticate, requireOwner, async (req, res) => {
   try {
-    const { orderId } = req.body;
+    const { orderId, returnRequestId } = req.body;
     if (!orderId) return res.status(400).json({ error: 'orderId is required' });
     if (!firestoreDb) return res.status(500).json({ error: 'Database not configured' });
 
@@ -385,22 +566,51 @@ app.post('/api/refund-order', authenticate, requireOwner, async (req, res) => {
     if (!order.stripePaymentIntentId) {
       return res.status(400).json({ error: 'No payment found for this order' });
     }
-    if (order.returnStatus === 'refunded') {
-      return res.status(400).json({ error: 'This order has already been refunded' });
+
+    let refundAmount = order.total;
+    let returnSnap = null;
+    if (returnRequestId) {
+      returnSnap = await firestoreDb.collection('returnRequests').doc(returnRequestId).get();
+      if (!returnSnap.exists) return res.status(404).json({ error: 'Return request not found' });
+      const r = returnSnap.data();
+      if (r.orderId !== orderId) return res.status(400).json({ error: 'Return does not belong to this order' });
+      if (r.status === 'refunded') return res.status(400).json({ error: 'This return has already been refunded' });
+      if (r.status !== 'received') {
+        return res.status(400).json({ error: 'Wait until the seller confirms the return has been received before refunding' });
+      }
+      refundAmount = (r.items || []).reduce((sum, i) => sum + (Number(i.price) || 0) * (i.quantity || 1), 0);
+      if (refundAmount <= 0) return res.status(400).json({ error: 'Return amount is zero' });
+    } else {
+      if (order.returnStatus === 'refunded') {
+        return res.status(400).json({ error: 'This order has already been refunded' });
+      }
     }
+
+    const previouslyRefunded = Number(order.refundedAmount) || 0;
+    const remaining = Math.round((order.total - previouslyRefunded) * 100) / 100;
+    refundAmount = Math.min(refundAmount, remaining);
+    if (refundAmount <= 0) return res.status(400).json({ error: 'No refundable amount remaining on this order' });
 
     const refund = await stripe.refunds.create({
       payment_intent: order.stripePaymentIntentId,
+      amount: Math.round(refundAmount * 100),
     });
 
+    const now = new Date().toISOString();
+    const totalRefunded = Math.round((previouslyRefunded + refundAmount) * 100) / 100;
     await snap.ref.set({
-      returnStatus: 'refunded',
-      refundedAt: new Date().toISOString(),
+      refundedAmount: totalRefunded,
+      refundedAt: now,
       stripeRefundId: refund.id,
+      ...(totalRefunded >= order.total - 0.01 ? { returnStatus: 'refunded' } : {}),
     }, { merge: true });
 
-    console.log(`Refund issued for order ${orderId}: ${refund.id} (£${refund.amount / 100})`);
-    res.json({ refundId: refund.id, status: refund.status, amount: refund.amount / 100 });
+    if (returnSnap) {
+      await returnSnap.ref.set({ status: 'refunded', refundId: refund.id, updatedAt: now }, { merge: true });
+    }
+
+    console.log(`Refund issued for order ${orderId}: ${refund.id} (£${refundAmount})`);
+    res.json({ refundId: refund.id, status: refund.status, amount: refundAmount });
   } catch (err) {
     console.error('Refund error:', err.message, '| type:', err.type);
     res.status(500).json({ error: err.message });

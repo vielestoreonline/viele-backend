@@ -509,4 +509,44 @@ module.exports = {
   sendSwapAcceptedEmail,
   sendSellerOrderNotification,
   sendPayoutConfirmationEmail,
+  sendReturnEmail,
 };
+
+// Return lifecycle email (request / decision / tracking / receipt / refund / new message)
+async function sendReturnEmail({ to, name, orderRef, event, body, ctaUrl }) {
+  if (!resend) {
+    console.log('[EMAIL MOCK] Return email to:', to, 'Event:', event, 'Order:', orderRef);
+    return { id: 'mock-return-' + Date.now() };
+  }
+
+  const subject = `Return update for order #${orderRef}`;
+  try {
+    const result = await resend.emails.send({
+      from: `Viele <${FROM_EMAIL}>`,
+      to,
+      subject,
+      html: `
+        <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto;">
+          <div style="background: #000; color: #fff; padding: 30px; text-align: center;">
+            <h1 style="margin: 0; font-size: 28px; letter-spacing: 2px;">VIELE</h1>
+          </div>
+          <div style="padding: 40px 30px;">
+            <h2 style="font-size: 22px; margin-bottom: 16px;">Hi ${name || 'there'},</h2>
+            <p style="font-size: 16px; color: #333; line-height: 1.6;">${body}</p>
+            ${ctaUrl ? `<div style="text-align: center; margin: 28px 0;">
+              <a href="${ctaUrl}" style="background: #000; color: #fff; padding: 14px 32px; text-decoration: none; border-radius: 30px; font-size: 15px; display: inline-block;">View Return</a>
+            </div>` : ''}
+            <p style="font-size: 13px; color: #999;">Order #${orderRef}</p>
+          </div>
+          <div style="background: #f5f5f5; padding: 20px 30px; text-align: center; font-size: 12px; color: #999;">
+            <p>Viele Marketplace • Returns Support</p>
+          </div>
+        </div>
+      `,
+    });
+    return result;
+  } catch (error) {
+    console.error('Failed to send return email:', error);
+    return null;
+  }
+}
