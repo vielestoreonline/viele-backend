@@ -648,6 +648,25 @@ app.get('/api/payout-balance', authenticate, async (req, res) => {
   }
 });
 
+// Recalculate a product's average rating + count from real review docs (Admin SDK,
+// so shoppers leaving reviews aren't blocked by product write rules)
+app.post('/api/reviews/sync-rating', authenticate, async (req, res) => {
+  try {
+    const { productId } = req.body;
+    if (!productId) return res.status(400).json({ error: 'productId is required' });
+    const snap = await firestoreDb.collection('reviews').where('productId', '==', productId).get();
+    const ratings = snap.docs.map((d) => Number(d.data().rating) || 0).filter((r) => r > 0);
+    const reviewCount = ratings.length;
+    const averageRating = reviewCount > 0
+      ? Math.round((ratings.reduce((s, r) => s + r, 0) / reviewCount) * 10) / 10
+      : 0;
+    await firestoreDb.collection('products').doc(productId).set({ averageRating, reviewCount }, { merge: true });
+    res.json({ averageRating, reviewCount });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
 // Send return lifecycle emails to the right parties
 app.post('/api/email/return-update', authenticate, async (req, res) => {
   try {
