@@ -237,7 +237,7 @@ app.post('/api/seller-account-status', authenticate, async (req, res) => {
 // ==========================================
 // Transfer money from your account to the seller's connected account
 const PAYOUT_HOLD_DAYS = 14;
-const COMMISSION_RATES = { premiere: 0.05, pro: 0.03, 'pro-plus': 0.01 };
+const COMMISSION_RATES = { premiere: 0.10, pro: 0.05, 'pro-plus': 0.02 };
 const OPEN_RETURN_STATUSES = new Set(['requested', 'approved', 'in-transit', 'received']);
 
 function toIsoDate(value) {
@@ -248,10 +248,136 @@ function toIsoDate(value) {
 }
 
 function grossForItems(order, brandId) {
-  return (order.items || [])
+  const raw = (order.items || [])
     .filter((i) => i.product?.brandId === brandId)
     .reduce((sum, i) => sum + (Number(i.product?.price) || 0) * (i.quantity || 1), 0);
+  // Seller-funded discounts come out of that seller's gross; platform-funded ones are absorbed by Viele
+  const sellerDiscount =
+    order.discountFundedBy === 'seller' && order.discountBrandId === brandId
+      ? Number(order.discountAmount) || 0
+      : 0;
+  return Math.max(0, Math.round((raw - sellerDiscount) * 100) / 100);
 }
+
+// Shared promo validation — used by both the checkout preview and the real Stripe session
+async function evaluateDiscountCode(rawCode, userId, items) {
+  const codeStr = String(rawCode || '').trim().toUpperCase();
+  if (!codeStr) return { error: 'Enter a discount code' };
+
+  const snap = await firestoreDb.collection('discountCodes').doc(codeStr).get();
+  if (!snap.exists) return { error: 'That discount code doesn\'t exist' };
+  const code = snap.data();
+
+  if (!code.active) return { error: 'That discount code is no longer active' };
+  if (code.expiresAt && new Date(code.expiresAt).getTime() < Date.now()) {
+    return { error: 'That discount code has expired' };
+  }
+  if (code.maxUses && (code.uses || 0) >= code.maxUses) {
+    return { error: 'That discount code has been fully redeemed' };
+  }
+  if (Array.isArray(code.usedBy) && code.usedBy.includes(userId)) {
+    return { error: 'You have already used this discount code' };
+  }
+
+  const list = Array.isArray(items) ? items : [];
+  const eligible = list.filter((i) => {
+    const brandId = i.brandId || i.product?.brandId;
+    return code.scope === 'platform' || brandId === code.brandId;
+  });
+  if (eligible.length === 0) {
+    return { error: code.scope === 'brand' ? 'This code only applies to items from that store' : 'No eligible items in your bag' };
+  }
+
+  const eligibleSubtotal = eligible.reduce(
+    (sum, i) => sum + (Number(i.price ?? i.product?.price) || 0) * (i.quantity || 1),
+    0
+  );
+  if (code.minSpend && eligibleSubtotal < code.minSpend) {
+    return { error: `Minimum spend of £${Number(code.minSpend).toFixed(2)} required for this code` };
+  }
+
+  const rawDiscount = code.type === 'percent'
+    ? (eligibleSubtotal * Number(code.value)) / 100
+    : Number(code.value);
+  const discountAmount = Math.min(eligibleSubtotal, Math.round(rawDiscount * 100) / 100);
+  if (discountAmount <= 0) return { error: 'Discount amount is zero' };
+
+  return {
+    code: codeStr,
+    discountAmount,
+    fundedBy: code.fundedBy,
+    brandId: code.brandId || null,
+  };
+}
+
+app.post('/api/discounts/validate', authenticate, async (req, res) => {
+  try {
+    const { code, items } = req.body;
+    const result = await evaluateDiscountCode(code, req.user.uid, items);
+    if (result.error) return res.status(400).json({ error: result.error });
+    res.json(result);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+function generateWelcomeCode() {
+  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  let suffix = '';
+  for (let i = 0; i < 6; i++) suffix += chars[Math.floor(Math.random() * chars.length)];
+  return `WELCOME-${suffix}`;
+}
+
+// Public newsletter signup — issues a single-use 15% Viele Official code by email
+app.post('/api/newsletter/subscribe', async (req, res) => {
+  try {
+    const email = String(req.body?.email || '').trim().toLowerCase();
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      return res.status(400).json({ error: 'Enter a valid email address' });
+    }
+
+    const existing = await firestoreDb.collection('newsletter').where('email', '==', email).limit(1).get();
+    let code;
+    let expiresAt;
+
+    if (!existing.empty && existing.docs[0].data().discountCode) {
+      code = existing.docs[0].data().discountCode;
+      expiresAt = existing.docs[0].data().discountExpiresAt;
+    } else {
+      code = generateWelcomeCode();
+      expiresAt = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString();
+      await firestoreDb.collection('discountCodes').doc(code).set({
+        code,
+        type: 'percent',
+        value: 15,
+        scope: 'brand',
+        brandId: 'viele-official',
+        ownerId: 'platform',
+        fundedBy: 'platform',
+        maxUses: 1,
+        uses: 0,
+        usedBy: [],
+        expiresAt,
+        active: true,
+        createdAt: new Date().toISOString(),
+      });
+      await firestoreDb.collection('newsletter').add({
+        email,
+        discountCode: code,
+        discountExpiresAt: expiresAt,
+        source: 'homepage-newsletter',
+        createdAt: new Date().toISOString(),
+      });
+    }
+
+    const sent = await emailService.sendNewsletterWelcomeEmail({ to: email, code, expiresAt });
+    if (!sent) return res.status(502).json({ error: 'Could not send the welcome email right now — please try again' });
+    res.json({ ok: true });
+  } catch (err) {
+    console.error('Newsletter subscribe error:', err.message);
+    res.status(500).json({ error: err.message });
+  }
+});
 
 // Server-side balance calculation — never trust a balance figure sent by the browser.
 // A delivered order clears PAYOUT_HOLD_DAYS after delivery and only once any return
@@ -262,7 +388,7 @@ async function calculateSellerBalance(userId, userData) {
   if (!brandId) return { available: 0, clearing: 0, pending: 0, paidOut: 0 };
 
   const tier = isOwner ? 'pro-plus' : userData.tier;
-  const commissionRate = isOwner ? 0 : (COMMISSION_RATES[tier] ?? 0.05);
+  const commissionRate = isOwner ? 0 : (COMMISSION_RATES[tier] ?? 0.10);
 
   const [ordersSnap, payoutsSnap, returnsSnap] = await Promise.all([
     firestoreDb.collection('orders').get(),
@@ -370,7 +496,7 @@ app.post('/api/payout-seller', authenticate, async (req, res) => {
       to: userData.email,
       sellerName: userData.storeName || userData.name || 'there',
       amount: requested,
-      orderId: 'payout',
+      reference: transfer.id,
     }).catch(() => {});
 
     console.log(`Payout to seller ${req.user.uid}: £${requested} → ${sellerStripeAccountId} (${transfer.id})`);
@@ -459,10 +585,41 @@ app.post('/api/checkout-order', authenticate, async (req, res) => {
       });
     }
 
+    // Validate & apply any discount code server-side via a one-time Stripe coupon
+    let discountUpdate = { discountCode: null, discountAmount: 0 };
+    let stripeDiscounts;
+    const requestedCode = String(req.body.discountCode || '').trim().toUpperCase();
+    if (requestedCode) {
+      const evaluation = await evaluateDiscountCode(requestedCode, req.user.uid, order.items);
+      if (evaluation.error) return res.status(400).json({ error: evaluation.error });
+
+      const coupon = await stripe.coupons.create({
+        amount_off: Math.round(evaluation.discountAmount * 100),
+        currency: 'gbp',
+        duration: 'once',
+        name: evaluation.code,
+      });
+      stripeDiscounts = [{ coupon: coupon.id }];
+      discountUpdate = {
+        discountCode: evaluation.code,
+        discountAmount: evaluation.discountAmount,
+        discountFundedBy: evaluation.fundedBy,
+        discountBrandId: evaluation.brandId,
+      };
+    }
+
+    const subtotal = (order.items || []).reduce(
+      (sum, i) => sum + (Number(i.product?.price) || 0) * (i.quantity || 1),
+      0
+    );
+    const finalTotal = Math.round((subtotal - discountUpdate.discountAmount + (Number(order.fee) || 0)) * 100) / 100;
+    await orderSnap.ref.set({ ...discountUpdate, total: finalTotal }, { merge: true });
+
     const frontendUrl = process.env.FRONTEND_URL || 'https://www.viele.store';
     const session = await stripe.checkout.sessions.create({
       mode: 'payment',
       line_items: lineItems,
+      ...(stripeDiscounts ? { discounts: stripeDiscounts } : {}),
       customer_email: order.buyerEmail || undefined,
       client_reference_id: orderId,
       metadata: { orderId },
@@ -764,14 +921,29 @@ app.post('/api/webhook', async (req, res) => {
         }
       } else if (session.mode === 'payment' && firestoreDb && session.metadata?.orderId) {
         const orderRef = firestoreDb.collection('orders').doc(session.metadata.orderId);
+        const existingSnap = await orderRef.get();
+        const existingOrder = existingSnap.data() || {};
         await orderRef.set({
           // Payment received — the SELLER manually confirms the order from their dashboard
           status: 'paid',
           stripeSessionId: session.id,
           stripePaymentIntentId: session.payment_intent,
           paidAt: new Date().toISOString(),
+          ...(typeof session.amount_total === 'number' ? { total: session.amount_total / 100 } : {}),
         }, { merge: true });
         console.log(`Order payment completed: ${session.metadata.orderId}`);
+
+        // Count a redemption only once payment actually succeeds
+        if (existingOrder.discountCode) {
+          try {
+            await firestoreDb.collection('discountCodes').doc(existingOrder.discountCode).set({
+              uses: admin.firestore.FieldValue.increment(1),
+              ...(existingOrder.userId ? { usedBy: admin.firestore.FieldValue.arrayUnion(existingOrder.userId) } : {}),
+            }, { merge: true });
+          } catch (discountErr) {
+            console.error('Failed to record discount redemption:', discountErr.message);
+          }
+        }
 
         // Best-effort confirmation email
         try {
@@ -781,14 +953,18 @@ app.post('/api/webhook', async (req, res) => {
             await emailService.sendOrderConfirmationEmail({
               to: order.buyerEmail,
               name: order.shippingAddress?.fullName || 'there',
-              orderId: session.metadata.orderId,
+              orderId: order.reference || session.metadata.orderId,
               items: (order.items || []).map((i) => ({
                 image: i.product?.image || '',
                 name: i.product?.name || 'Product',
+                size: i.size || '',
+                color: i.color || '',
                 quantity: i.quantity || 1,
                 price: i.product?.price || 0,
               })),
               total: order.total || 0,
+              discountCode: order.discountCode,
+              discountAmount: order.discountAmount || 0,
               shippingAddress: order.shippingAddress || {},
             });
           }

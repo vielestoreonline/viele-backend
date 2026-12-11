@@ -145,7 +145,7 @@ async function sendPasswordResetEmail({ to, name, resetToken }) {
 // ==========================================
 // ORDER CONFIRMATION EMAIL (to buyer)
 // ==========================================
-async function sendOrderConfirmationEmail({ to, name, orderId, items, total, shippingAddress }) {
+async function sendOrderConfirmationEmail({ to, name, orderId, items, total, shippingAddress, discountCode, discountAmount }) {
   if (!resend) {
     console.log('[EMAIL MOCK] Order confirmation to:', to, 'Order:', orderId);
     return { id: 'mock-order-' + Date.now() };
@@ -158,7 +158,7 @@ async function sendOrderConfirmationEmail({ to, name, orderId, items, total, shi
       </td>
       <td style="padding: 10px; border-bottom: 1px solid #eee;">
         <p style="margin: 0; font-weight: 600;">${item.name}</p>
-        <p style="margin: 5px 0 0; color: #999; font-size: 14px;">Qty: ${item.quantity}</p>
+        <p style="margin: 5px 0 0; color: #999; font-size: 14px;">${[item.size, item.color].filter(Boolean).join(' · ')}${[item.size, item.color].some(Boolean) ? ' · ' : ''}Qty: ${item.quantity}</p>
       </td>
       <td style="padding: 10px; border-bottom: 1px solid #eee; text-align: right;">
         £${(item.price * item.quantity).toFixed(2)}
@@ -166,11 +166,17 @@ async function sendOrderConfirmationEmail({ to, name, orderId, items, total, shi
     </tr>
   `).join('');
 
+  const discountRow = discountAmount > 0 ? `
+    <tr>
+      <td colspan="2" style="padding: 10px; text-align: right; color: #15803d;">Discount${discountCode ? ` (${discountCode})` : ''}</td>
+      <td style="padding: 10px; text-align: right; color: #15803d;">−£${Number(discountAmount).toFixed(2)}</td>
+    </tr>` : '';
+
   try {
     const result = await resend.emails.send({
       from: `Viele Orders <${FROM_EMAIL}>`,
       to,
-      subject: `Order Confirmed #${orderId}`,
+      subject: `Order received #${orderId}`,
       html: `
         <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto;">
           <div style="background: #000; color: #fff; padding: 30px; text-align: center;">
@@ -178,20 +184,21 @@ async function sendOrderConfirmationEmail({ to, name, orderId, items, total, shi
           </div>
           
           <div style="padding: 40px 30px;">
-            <h2 style="font-size: 24px; margin-bottom: 10px;">Order Confirmed!</h2>
+            <h2 style="font-size: 24px; margin-bottom: 10px;">Payment received</h2>
             <p style="color: #999; margin-bottom: 30px;">Order #${orderId}</p>
             
             <p style="font-size: 16px; line-height: 1.6; color: #333;">
-              Hi ${name || 'there'}, thanks for your order! We've received your payment and the seller is preparing your items.
+              Hi ${name || 'there'}, thanks for your order. Your payment has been received and the seller will confirm your order shortly.
             </p>
             
             <div style="background: #f5f5f5; border-radius: 12px; padding: 20px; margin: 30px 0;">
               <h3 style="margin: 0 0 15px; font-size: 16px;">Order Summary</h3>
               <table style="width: 100%; border-collapse: collapse;">
                 ${itemsHtml}
+                ${discountRow}
                 <tr>
-                  <td colspan="2" style="padding: 10px; text-align: right; font-weight: 600;">Total</td>
-                  <td style="padding: 10px; text-align: right; font-weight: 600;">£${total.toFixed(2)}</td>
+                  <td colspan="2" style="padding: 10px; text-align: right; font-weight: 600;">Total paid</td>
+                  <td style="padding: 10px; text-align: right; font-weight: 600;">£${Number(total).toFixed(2)}</td>
                 </tr>
               </table>
             </div>
@@ -199,21 +206,20 @@ async function sendOrderConfirmationEmail({ to, name, orderId, items, total, shi
             <div style="background: #f5f5f5; border-radius: 12px; padding: 20px; margin: 20px 0;">
               <h3 style="margin: 0 0 10px; font-size: 16px;">Shipping Address</h3>
               <p style="margin: 0; color: #555; line-height: 1.6;">
-                ${shippingAddress.name}<br>
-                ${shippingAddress.address}<br>
+                ${shippingAddress.fullName || shippingAddress.name || ''}<br>
+                ${shippingAddress.street || shippingAddress.address || ''}<br>
                 ${shippingAddress.city}, ${shippingAddress.postcode}
               </p>
             </div>
             
-            <div style="background: #e8f5e9; border-radius: 12px; padding: 20px; margin: 20px 0;">
-              <p style="margin: 0; color: #2e7d32; font-size: 14px;">
-                <strong>Payment Status:</strong> Held securely by Viele<br>
-                Your payment will be released to the seller once you confirm delivery.
+            <div style="background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 12px; padding: 20px; margin: 20px 0;">
+              <p style="margin: 0; color: #334155; font-size: 14px; line-height: 1.6;">
+                <strong>Tracking your return window:</strong> You have 14 days from delivery to request a return. Follow your seller's tracking updates on Track Order.
               </p>
             </div>
             
             <div style="text-align: center; margin: 30px 0;">
-              <a href="${APP_URL}/order/${orderId}" 
+              <a href="${APP_URL}/track" 
                  style="background: #000; color: #fff; padding: 15px 40px; text-decoration: none; border-radius: 30px; font-size: 16px; display: inline-block;">
                 Track Order
               </a>
@@ -301,7 +307,7 @@ async function sendSellerOrderNotification({ to, sellerName, orderId, items, tot
 // ==========================================
 // PAYOUT CONFIRMATION EMAIL (to seller)
 // ==========================================
-async function sendPayoutConfirmationEmail({ to, sellerName, amount, orderId }) {
+async function sendPayoutConfirmationEmail({ to, sellerName, amount, reference }) {
   if (!resend) {
     console.log('[EMAIL MOCK] Payout confirmation to:', to, 'Amount:', amount);
     return { id: 'mock-payout-' + Date.now() };
@@ -311,7 +317,7 @@ async function sendPayoutConfirmationEmail({ to, sellerName, amount, orderId }) 
     const result = await resend.emails.send({
       from: `Viele Payments <${FROM_EMAIL}>`,
       to,
-      subject: 'Payout Processed',
+      subject: 'Your Viele payout is on its way',
       html: `
         <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto;">
           <div style="background: #000; color: #fff; padding: 30px; text-align: center;">
@@ -319,17 +325,17 @@ async function sendPayoutConfirmationEmail({ to, sellerName, amount, orderId }) 
           </div>
           
           <div style="padding: 40px 30px; text-align: center;">
-            <h2 style="font-size: 24px; margin-bottom: 20px;">Payout Processed!</h2>
+            <h2 style="font-size: 24px; margin-bottom: 20px;">Payout processed</h2>
             <p style="font-size: 16px; color: #333;">Hi ${sellerName},</p>
             
             <div style="background: #e8f5e9; border-radius: 12px; padding: 30px; margin: 30px 0;">
               <p style="margin: 0 0 10px; color: #2e7d32; font-size: 14px;">AMOUNT</p>
               <p style="margin: 0; font-size: 36px; font-weight: bold; color: #2e7d32;">£${parseFloat(amount).toFixed(2)}</p>
-              <p style="margin: 10px 0 0; color: #666; font-size: 14px;">Order #${orderId}</p>
+              ${reference ? `<p style="margin: 10px 0 0; color: #666; font-size: 13px;">Transfer ref: ${reference}</p>` : ''}
             </div>
             
             <p style="font-size: 14px; color: #999;">
-              Funds will appear in your account within 3-5 business days.
+              Funds usually reach your bank within 3–5 business days via Stripe.
             </p>
           </div>
           
@@ -510,7 +516,55 @@ module.exports = {
   sendSellerOrderNotification,
   sendPayoutConfirmationEmail,
   sendReturnEmail,
+  sendNewsletterWelcomeEmail,
 };
+
+// Newsletter 15% welcome code (Viele Official store)
+async function sendNewsletterWelcomeEmail({ to, code, expiresAt }) {
+  if (!resend) {
+    console.log('[EMAIL MOCK] Newsletter welcome to:', to, 'Code:', code);
+    return { id: 'mock-newsletter-' + Date.now() };
+  }
+  const expiryText = expiresAt
+    ? new Date(expiresAt).toLocaleDateString('en-GB', { day: 'numeric', month: 'long', year: 'numeric' })
+    : null;
+  try {
+    const result = await resend.emails.send({
+      from: `Viele <${FROM_EMAIL}>`,
+      to,
+      subject: 'Your 15% welcome code for Viele Official',
+      html: `
+        <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto;">
+          <div style="background: #000; color: #fff; padding: 30px; text-align: center;">
+            <h1 style="margin: 0; font-size: 28px; letter-spacing: 2px;">VIELE</h1>
+          </div>
+          <div style="padding: 40px 30px; text-align: center;">
+            <h2 style="font-size: 24px; margin-bottom: 16px;">Welcome to Viele</h2>
+            <p style="font-size: 16px; color: #333; line-height: 1.6;">
+              Here's <strong>15% off</strong> your next order from the Viele Official store. Enter this code at checkout:
+            </p>
+            <div style="display: inline-block; border: 1px dashed #000; border-radius: 12px; padding: 16px 32px; margin: 24px 0; font-size: 26px; font-weight: bold; letter-spacing: 2px;">
+              ${code}
+            </div>
+            ${expiryText ? `<p style="font-size: 13px; color: #999;">Valid until ${expiryText} · Single use · Viele Official store only</p>` : ''}
+            <div style="margin-top: 28px;">
+              <a href="${APP_URL}/store/viele-official" style="background: #000; color: #fff; padding: 14px 32px; text-decoration: none; border-radius: 30px; font-size: 15px; display: inline-block;">
+                Shop Viele Official
+              </a>
+            </div>
+          </div>
+          <div style="background: #f5f5f5; padding: 20px 30px; text-align: center; font-size: 12px; color: #999;">
+            <p>You're receiving this because you joined the Viele newsletter. Unsubscribe anytime by emailing ${process.env.SUPPORT_EMAIL || 'vielestoreonline@gmail.com'}.</p>
+          </div>
+        </div>
+      `,
+    });
+    return result;
+  } catch (error) {
+    console.error('Failed to send newsletter welcome email:', error);
+    return null;
+  }
+}
 
 // Return lifecycle email (request / decision / tracking / receipt / refund / new message)
 async function sendReturnEmail({ to, name, orderRef, event, body, ctaUrl }) {
