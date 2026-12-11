@@ -104,22 +104,65 @@ async function syncSubscriptionToUser(subscription) {
 const allowedOrigins = [
   'http://localhost:5173',           // Local dev
   'http://localhost:3000',           // Local dev alt
+  'capacitor://localhost',           // iOS app
+  'http://localhost',                // Capacitor native
   'https://www.viele.store',         // Production custom domain
+  'https://viele.store',             // Apex domain
   'https://viele-store.vercel.app',  // Production Vercel
   'https://viele-store-f40hheqny-vielestoreonline-8278s-projects.vercel.app',
 ];
 
 app.use(cors({
   origin: function(origin, callback) {
+    // Allow same-origin/server-to-server (no Origin header) and known app origins only
     if (!origin || allowedOrigins.includes(origin)) {
       callback(null, true);
     } else {
       console.log('Blocked origin:', origin);
-      callback(null, true); // Allow all for now during development
+      callback(null, false);
     }
   },
   credentials: true,
 }));
+
+// Basic security headers
+app.use((req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  next();
+});
+
+// Lightweight in-memory sliding-window rate limiter (single Railway instance)
+function rateLimit({ windowMs, max, keyPrefix }) {
+  const hits = new Map();
+  setInterval(() => {
+    const now = Date.now();
+    for (const [key, entry] of hits) {
+      if (now - entry.start > windowMs) hits.delete(key);
+    }
+  }, windowMs).unref();
+
+  return (req, res, next) => {
+    const key = `${keyPrefix}:${req.user?.uid || req.ip}`;
+    const now = Date.now();
+    let entry = hits.get(key);
+    if (!entry || now - entry.start > windowMs) {
+      entry = { start: now, count: 0 };
+      hits.set(key, entry);
+    }
+    entry.count += 1;
+    if (entry.count > max) {
+      res.setHeader('Retry-After', Math.ceil((entry.start + windowMs - now) / 1000));
+      return res.status(429).json({ error: 'Too many requests — please try again shortly' });
+    }
+    next();
+  };
+}
+
+const newsletterLimiter = rateLimit({ windowMs: 15 * 60 * 1000, max: 5, keyPrefix: 'newsletter' });
+const emailLimiter = rateLimit({ windowMs: 15 * 60 * 1000, max: 10, keyPrefix: 'email' });
+const checkoutLimiter = rateLimit({ windowMs: 15 * 60 * 1000, max: 30, keyPrefix: 'checkout' });
 
 // Webhook route needs the RAW body for signature verification - must run before express.json()
 app.use('/api/webhook', express.raw({ type: 'application/json' }));
@@ -329,7 +372,7 @@ function generateWelcomeCode() {
 }
 
 // Public newsletter signup — issues a single-use 15% Viele Official code by email
-app.post('/api/newsletter/subscribe', async (req, res) => {
+app.post('/api/newsletter/subscribe', newsletterLimiter, async (req, res) => {
   try {
     const email = String(req.body?.email || '').trim().toLowerCase();
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
@@ -515,10 +558,14 @@ app.post('/api/payout-seller', authenticate, async (req, res) => {
 // ==========================================
 // GET PAYOUT STATUS
 // ==========================================
-app.get('/api/payout/:transferId', async (req, res) => {
+app.get('/api/payout/:transferId', authenticate, async (req, res) => {
   try {
     const { transferId } = req.params;
     const transfer = await stripe.transfers.retrieve(transferId);
+    const isOwner = OWNER_EMAILS.includes(req.user.email);
+    if (!isOwner && transfer.metadata?.sellerId !== req.user.uid) {
+      return res.status(403).json({ error: 'Not authorised to view this payout' });
+    }
 
     res.json({
       transferId: transfer.id,
@@ -534,11 +581,61 @@ app.get('/api/payout/:transferId', async (req, res) => {
 });
 
 // ==========================================
+// SELLER ORDERS (scoped to the caller's store only)
+// ==========================================
+app.get('/api/seller-orders', authenticate, async (req, res) => {
+  try {
+    const userSnap = await firestoreDb.collection('users').doc(req.user.uid).get();
+    const userData = userSnap.data() || {};
+    const brandId = userData.brandId || (OWNER_EMAILS.includes(req.user.email) ? 'viele-official' : null);
+    if (!brandId) return res.status(403).json({ error: 'No store associated with this account' });
+
+    const ordersSnap = await firestoreDb.collection('orders').get();
+    const brandIdCache = new Map();
+    const results = [];
+
+    for (const docSnap of ordersSnap.docs) {
+      const order = docSnap.data();
+      const items = Array.isArray(order.items) ? order.items : [];
+      if (!items.some((i) => i.product?.brandId === brandId)) continue;
+
+      const brandIds = [...new Set(items.map((i) => i.product?.brandId).filter(Boolean))];
+      if (!Array.isArray(order.brandIds) || !Array.isArray(order.sellerIds)) {
+        try {
+          const sellerIds = [];
+          for (const bid of brandIds) {
+            if (!brandIdCache.has(bid)) {
+              const bSnap = await firestoreDb.collection('brands').doc(bid).get();
+              brandIdCache.set(bid, bSnap.data()?.sellerId || null);
+            }
+            const sid = brandIdCache.get(bid);
+            if (sid) sellerIds.push(sid);
+          }
+          await docSnap.ref.set({ brandIds, sellerIds }, { merge: true });
+          order.brandIds = brandIds;
+          order.sellerIds = sellerIds;
+        } catch (backfillErr) {
+          console.warn('Order backfill skipped for', docSnap.id, backfillErr.message);
+        }
+      }
+
+      results.push({ id: docSnap.id, ...order });
+    }
+
+    results.sort((a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime());
+    res.json({ orders: results });
+  } catch (err) {
+    console.error('Seller orders error:', err.message);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// ==========================================
 // ORDER CHECKOUT (buyer pays via hosted Stripe Checkout)
 // ==========================================
 // Line items are built SERVER-SIDE from the Firestore order, so the buyer
 // can never tamper with amounts. Money lands in the platform account (escrow).
-app.post('/api/checkout-order', authenticate, async (req, res) => {
+app.post('/api/checkout-order', authenticate, checkoutLimiter, async (req, res) => {
   try {
     const { orderId } = req.body;
     if (!orderId) return res.status(400).json({ error: 'orderId is required' });
@@ -1016,7 +1113,7 @@ app.post('/api/webhook', async (req, res) => {
 // ==========================================
 // GET PLATFORM BALANCE
 // ==========================================
-app.get('/api/balance', async (req, res) => {
+app.get('/api/balance', authenticate, requireOwner, async (req, res) => {
   try {
     const balance = await stripe.balance.retrieve();
     res.json({
@@ -1038,7 +1135,7 @@ app.get('/api/balance', async (req, res) => {
 // ==========================================
 // GET TRANSACTIONS
 // ==========================================
-app.get('/api/transactions', async (req, res) => {
+app.get('/api/transactions', authenticate, requireOwner, async (req, res) => {
   try {
     const limit = parseInt(req.query.limit) || 10;
 
@@ -1068,7 +1165,7 @@ app.get('/api/transactions', async (req, res) => {
 // ==========================================
 
 // Send welcome email
-app.post('/api/email/welcome', async (req, res) => {
+app.post('/api/email/welcome', authenticate, emailLimiter, async (req, res) => {
   try {
     const { to, name } = req.body;
     if (!to || !name) {
@@ -1084,7 +1181,7 @@ app.post('/api/email/welcome', async (req, res) => {
 });
 
 // Send password reset email
-app.post('/api/email/password-reset', async (req, res) => {
+app.post('/api/email/password-reset', authenticate, emailLimiter, async (req, res) => {
   try {
     const { to, name, resetToken } = req.body;
     if (!to || !resetToken) {
@@ -1100,7 +1197,7 @@ app.post('/api/email/password-reset', async (req, res) => {
 });
 
 // Send order confirmation
-app.post('/api/email/order-confirmation', async (req, res) => {
+app.post('/api/email/order-confirmation', authenticate, requireOwner, async (req, res) => {
   try {
     const { to, name, orderId, items, total, shippingAddress } = req.body;
     if (!to || !orderId || !items || !total) {
@@ -1271,7 +1368,7 @@ app.post('/api/email/shipping-update', authenticate, async (req, res) => {
 });
 
 // Send seller notification
-app.post('/api/email/seller-notification', async (req, res) => {
+app.post('/api/email/seller-notification', authenticate, requireOwner, async (req, res) => {
   try {
     const { to, sellerName, orderId, items, total } = req.body;
     if (!to || !orderId || !items || !total) {
@@ -1293,7 +1390,7 @@ app.post('/api/email/seller-notification', async (req, res) => {
 });
 
 // Send payout confirmation
-app.post('/api/email/payout-confirmation', async (req, res) => {
+app.post('/api/email/payout-confirmation', authenticate, requireOwner, async (req, res) => {
   try {
     const { to, sellerName, amount, orderId } = req.body;
     if (!to || !amount) {
@@ -1338,7 +1435,7 @@ function requireOwner(req, res, next) {
 }
 
 // Get admin dashboard stats
-app.get('/api/admin/stats', async (req, res) => {
+app.get('/api/admin/stats', authenticate, requireOwner, async (req, res) => {
   try {
     // Return Stripe balance info
     const balance = await stripe.balance.retrieve();
@@ -1357,7 +1454,7 @@ app.get('/api/admin/stats', async (req, res) => {
 });
 
 // Get all payments (admin)
-app.get('/api/admin/payments', async (req, res) => {
+app.get('/api/admin/payments', authenticate, requireOwner, async (req, res) => {
   try {
     const limit = parseInt(req.query.limit) || 50;
     const charges = await stripe.charges.list({ limit });
@@ -1382,7 +1479,7 @@ app.get('/api/admin/payments', async (req, res) => {
 });
 
 // Get all payouts/transfers (admin)
-app.get('/api/admin/payouts', async (req, res) => {
+app.get('/api/admin/payouts', authenticate, requireOwner, async (req, res) => {
   try {
     const limit = parseInt(req.query.limit) || 50;
     const transfers = await stripe.transfers.list({ limit });
