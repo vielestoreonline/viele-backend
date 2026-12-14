@@ -83,6 +83,9 @@ async function syncSubscriptionToUser(subscription) {
     currentPeriodEnd: subscription.current_period_end
       ? new Date(subscription.current_period_end * 1000).toISOString()
       : null,
+    trialEnd: subscription.trial_end
+      ? new Date(subscription.trial_end * 1000).toISOString()
+      : null,
   }, { merge: true });
   console.log(`Synced subscription ${subscription.id} (${subscription.status}) -> user ${snap.docs[0].id}`);
 
@@ -908,20 +911,64 @@ app.post('/api/subscription/checkout', authenticate, async (req, res) => {
     }
 
     const frontendUrl = process.env.FRONTEND_URL || 'https://www.viele.store';
+
+    // Optional owner-invited 1-month free trial (Pro+). Verified server-side:
+    // the user doc must carry a trialOffer and never have used a trial before.
+    let trialDays = null;
+    if (req.body.trial === true) {
+      const userSnap = await firestoreDb.collection('users').doc(uid).get();
+      const userData = userSnap.data() || {};
+      if (!userData.trialOffer || userData.trialOffer.tier !== tier) {
+        return res.status(403).json({ error: 'No trial invite found for this plan' });
+      }
+      if (userData.trialUsedAt) {
+        return res.status(403).json({ error: 'You have already used your free trial' });
+      }
+      trialDays = 30;
+    }
+
     const session = await stripe.checkout.sessions.create({
       mode: 'subscription',
       line_items: [{ price, quantity: 1 }],
       customer_email: email,
       client_reference_id: uid,
-      metadata: { uid, tier },
-      subscription_data: { metadata: { uid, tier } },
+      metadata: { uid, tier, ...(trialDays ? { trial: 'true' } : {}) },
+      subscription_data: {
+        metadata: { uid, tier, ...(trialDays ? { trial: 'true' } : {}) },
+        ...(trialDays ? { trial_period_days: trialDays } : {}),
+      },
       success_url: `${frontendUrl}/seller?subscribed=1`,
       cancel_url: `${frontendUrl}/seller`,
     });
 
-    res.json({ url: session.url });
+    res.json({ url: session.url, trialDays });
   } catch (err) {
     console.error('Checkout session error:', err.message, '| type:', err.type, '| code:', err.code, '| cause:', err.cause?.message || err.cause);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// ==========================================
+// OWNER: INVITE / REVOKE A 1-MONTH FREE PRO+ TRIAL
+// ==========================================
+app.post('/api/admin/offer-trial', authenticate, requireOwner, async (req, res) => {
+  try {
+    const { uid, revoke } = req.body;
+    if (!uid) return res.status(400).json({ error: 'uid is required' });
+    const ref = firestoreDb.collection('users').doc(uid);
+    const snap = await ref.get();
+    if (!snap.exists) return res.status(404).json({ error: 'User not found' });
+
+    if (revoke) {
+      await ref.update({ trialOffer: admin.firestore.FieldValue.delete() });
+      return res.json({ ok: true, revoked: true });
+    }
+
+    await ref.set({
+      trialOffer: { tier: 'pro-plus', invitedAt: new Date().toISOString(), invitedBy: req.user.uid },
+    }, { merge: true });
+    res.json({ ok: true });
+  } catch (err) {
     res.status(500).json({ error: err.message });
   }
 });
@@ -1022,6 +1069,18 @@ app.post('/api/webhook', async (req, res) => {
           subscriptionStatus: 'active',
         }, { merge: true });
         console.log(`Subscription checkout completed for user ${session.metadata.uid} (${session.metadata.tier})`);
+
+        // One-time trial: stamp usage and clear the invite
+        if (session.metadata?.trial === 'true') {
+          try {
+            await firestoreDb.collection('users').doc(session.metadata.uid).set({
+              trialUsedAt: new Date().toISOString(),
+              trialOffer: admin.firestore.FieldValue.delete(),
+            }, { merge: true });
+          } catch (trialErr) {
+            console.error('Failed to record trial usage:', trialErr.message);
+          }
+        }
 
         // Verified tick for Pro+ stores
         try {
