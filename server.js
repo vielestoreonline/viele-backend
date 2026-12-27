@@ -583,6 +583,55 @@ app.get('/api/payout/:transferId', authenticate, async (req, res) => {
   }
 });
 
+// Delete the caller's account: cancel any Stripe subscription, scrub PII from
+// order records (financial history is retained), remove user content, then
+// delete the Firestore doc and the Firebase Auth user.
+app.post('/api/account/delete', authenticate, async (req, res) => {
+  try {
+    const uid = req.user.uid;
+    const uref = firestoreDb.collection('users').doc(uid);
+    const usnap = await uref.get();
+    const udata = usnap.data() || {};
+
+    if (udata.stripeSubscriptionId) {
+      try { await stripe.subscriptions.cancel(udata.stripeSubscriptionId); } catch (e) {
+        console.warn('Subscription cancel failed during account deletion:', e.message);
+      }
+    }
+
+    const ordersSnap = await firestoreDb.collection('orders').where('userId', '==', uid).get();
+    if (!ordersSnap.empty) {
+      const batch = firestoreDb.batch();
+      ordersSnap.docs.forEach((d) => batch.update(d.ref, {
+        userId: 'deleted-user',
+        buyerEmail: null,
+        'shippingAddress.fullName': 'Deleted user',
+      }));
+      await batch.commit();
+    }
+
+    const swapSnap = await firestoreDb.collection('swapListings').where('ownerId', '==', uid).get();
+    for (const d of swapSnap.docs) await d.ref.delete();
+
+    const returnSnap = await firestoreDb.collection('returnRequests').where('userId', '==', uid).get();
+    for (const d of returnSnap.docs) await d.ref.delete();
+
+    if (udata.email) {
+      const newsSnap = await firestoreDb.collection('newsletter').where('email', '==', udata.email.toLowerCase()).get();
+      for (const d of newsSnap.docs) await d.ref.delete();
+    }
+
+    await uref.delete();
+    await admin.auth().deleteUser(uid);
+
+    console.log(`Account deleted: ${uid} (${udata.email || 'no email'})`);
+    res.json({ ok: true });
+  } catch (err) {
+    console.error('Account deletion error:', err.message);
+    res.status(500).json({ error: err.message });
+  }
+});
+
 // ==========================================
 // SELLER ORDERS (scoped to the caller's store only)
 // ==========================================
